@@ -191,6 +191,20 @@ wait
 is "next --wait blocks until a task is ready" "$(printf '%s\n' "$out" | bead_from)" "$E.4"
 W4=$(printf '%s\n' "$out" | wt_from)
 
+echo "== worktree failure undoes the claim"
+R3="$ROOT/nowt"
+bash "$FIX/make-sample-repo.sh" "$R3"
+E3=$(cd "$R3" && sw init docs/plans/textkit.md 2>/dev/null | epic_from)
+: >"$R3/.git/refs/heads/pplan" # a file where the branch directory must go
+out=$(cd "$R3" && sw next "$E3" --as blocked 2>&1); rc=$?
+is "next reports that no worktree could be created" "$rc" 23
+has "the message says the claim was undone" "$out" "The claim was undone"
+is "the failed claim leaves nothing in progress" "$(cd "$R3" && bd list --parent "$E3" --type task --status in_progress --limit 0 --json | grep -c '^    "id"')" 0
+rm "$R3/.git/refs/heads/pplan"
+out=$(cd "$R3" && sw next "$E3" --as unblocked 2>&1); rc=$?
+is "the task is claimable again afterwards" "$rc" 0
+cd "$R2"
+
 echo "== release and resume"
 echo "half done" >"$W4/bin/textkit"
 out=$(sw release "$E.4" -m "out of time" 2>&1); rc=$?

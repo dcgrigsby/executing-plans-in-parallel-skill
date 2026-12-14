@@ -25,6 +25,7 @@ bash [PPLAN] next [EPIC] --as [NAME] --wait 600
 - **Exit 0:** you now own one task. The output is your brief: the worktree path, the task text, the shared context, and what your peers are working on. Read all of it.
 - **Exit 10:** nothing became ready in time. Stop and report `NOTHING READY`.
 - **Exit 11:** the plan is finished. Stop and report `ALL DONE`.
+- **Exit 23:** you cannot write to the repository's git data, so you cannot work here. Nothing is claimed. Stop and report `NOTHING READY`, quoting the error under CONCERNS.
 
 Only this command gives you a task. Never start work on a task you did not claim, even if it looks idle.
 

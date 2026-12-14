@@ -35,6 +35,8 @@ Use superpowers:subagent-driven-development instead when `bd` is not installed, 
    | Neither | Ask your human partner to open a terminal per worker and paste the prompt | `loop` |
 
    Workers may be different harnesses and models in the same run.
+
+   A worker must be able to write to the repository's `.git` directory (worktrees, commits and landing all do). A sandboxed harness may deny that by default: Codex's `workspace-write` sandbox does, and needs `--add-dir <repository>/.git`. A worker that lacks the access exits `next` with code 23 and holds nothing; restart it with the access.
 5. **Each time a worker returns:**
    - Run `pplan status EPIC`.
    - If its task is still listed under "In progress", it died holding it: `pplan release BEAD -m "worker returned without landing"`.

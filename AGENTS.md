@@ -23,6 +23,7 @@ An agent skill that executes a Superpowers implementation plan with several work
 - **Every task must carry a `**Depends on:**` line; `init` refuses a plan without them.** Rationale: a mechanical check beats a prose reminder.
 - **Generated worker prompts pass `-C <repository>` on every command.** Rationale: a worker's shell may start in any directory; a live run on 2026-12-13 had a worker fail with "unknown epic" for exactly that reason.
 - **The repository folder is `executing-plans-in-parallel-skill`; the skill inside is `executing-plans-in-parallel`.** Dan's convention: a repository that holds a skill ends in `-skill`.
+- **A failed worktree creation undoes the claim (`next` exits 23).** Rationale: a Codex worker whose sandbox made `.git` read-only was left holding a task with no claim record, so `release` could not free it.
 - **Gas City is an optional runner, not a requirement.** Status: idea; routing a plan's beads through `gc sling` is untested.
 
 ## Testing a change
@@ -34,7 +35,8 @@ Run these before committing any change to `pplan`, `SKILL.md` or `worker-prompt.
 
 ## Verification record
 
-- 2026-12-13, Claude Sonnet subagents as workers, `textkit` plan: 5 of 5 tasks landed, tests green on `feature/textkit`, tasks 1 and 2 claimed in the same second by different workers, both `one` and `loop` modes used. Not exercised by a live run: a landing conflict, FACT/FAIL publishing, the controller's per-task review and `pplan add`, and any non-Claude worker. The script tests cover the first three mechanically.
+- 2026-12-13, Claude Sonnet subagents as workers, `textkit` plan: 5 of 5 tasks landed, tests green on `feature/textkit`, tasks 1 and 2 claimed in the same second by different workers, both `one` and `loop` modes used. Still not exercised by any live run: a landing conflict, FAIL publishing, and the controller's per-task review with `pplan add`. The script tests cover those mechanically.
+- 2026-12-13, mixed harnesses, `textkit` plan: one Codex worker (`codex exec -s workspace-write --add-dir <repo>/.git`, gpt-6.2-sol) and one Claude Sonnet subagent, both in `loop` mode. 5 of 5 tasks landed, interleaved (Codex took tasks 2 and 4, Claude 1, 3 and 5), tests green. Codex published three FACT entries and the Claude worker cited one of them. Without `--add-dir`, Codex could not create a worktree at all.
 - 2026-12-13, baseline without the worker prompt (two agents given only the `bd` epic): both claimed atomically with `bd update --claim`, but both edited the one shared checkout, each saw the other's half-written files in its test runs, and neither shared anything beyond the claim.
 
 ## Conventions

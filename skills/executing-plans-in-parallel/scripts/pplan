@@ -26,6 +26,7 @@ EX_ALL_DONE=11      # every task bead under the epic is closed
 EX_CONFLICT=20      # rebase onto the integration branch conflicted
 EX_TEST_FAILED=21   # the plan's test command failed after rebasing
 EX_LOCK_TIMEOUT=22  # another worker held the landing lock too long
+EX_NO_WORKTREE=23   # could not create the task's worktree; the claim was undone
 
 die() {
   echo "$PROG: $1" >&2
@@ -55,6 +56,7 @@ Worker commands
   next EPIC [--as NAME] [--wait SECONDS]
         Atomically claim the next ready task and create its worktree.
         Prints the brief. Exit 10: nothing ready yet. Exit 11: all done.
+        Exit 23: no worktree could be created; the claim was undone.
         --wait blocks up to SECONDS for a task to become ready.
   context EPIC
         Print the shared context (FACT / FAIL / DONE entries).
@@ -394,12 +396,26 @@ cmd_next() {
   branch="pplan/$bead"
   wtdir="$edir/wt/$bead"
   mkdir -p "$edir/wt" "$edir/claims"
+  local wt_ok=1
   if [ -d "$wtdir" ]; then
     : # a re-claim after a crash: keep the files that are there
   elif git -C "$MAIN" show-ref --verify --quiet "refs/heads/$branch"; then
-    git -C "$MAIN" worktree add -q "$wtdir" "$branch" >&2 # resume a released checkpoint
+    git -C "$MAIN" worktree add -q "$wtdir" "$branch" >&2 || wt_ok=0 # resume a released checkpoint
   else
-    git -C "$MAIN" worktree add -q "$wtdir" -b "$branch" "$integ" >&2
+    git -C "$MAIN" worktree add -q "$wtdir" -b "$branch" "$integ" >&2 || wt_ok=0
+  fi
+  if [ "$wt_ok" -eq 0 ]; then
+    # Never leave a task claimed by a worker that cannot work on it. The usual
+    # cause is a sandbox that makes the repository's .git read-only.
+    BEADS_ACTOR=$actor bdm unclaim "$bead" >/dev/null 2>&1 ||
+      bdm unclaim "$bead" --force >/dev/null 2>&1 || true
+    {
+      echo "NO WORKTREE: git could not create a worktree for $bead (see the error above)."
+      echo "The claim was undone; $bead is back in the queue and you hold nothing."
+      echo "If the error is a permission failure, this worker's sandbox cannot write to"
+      echo "$MAIN/.git and it cannot take part until it is restarted with that access."
+    } >&2
+    exit "$EX_NO_WORKTREE"
   fi
   printf '%s\n' "$actor" >"$edir/claims/$bead"
 
