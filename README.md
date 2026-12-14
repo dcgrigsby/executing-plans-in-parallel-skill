@@ -56,7 +56,7 @@ Not yet exercised by real agents: a landing conflict between two workers, a FAIL
 | [Superpowers](https://github.com/obra/superpowers) | Plans, worktrees, test-first tasks, per-task and final review |
 | [Beads](https://github.com/steveyegge/beads) | Dependency graph, ready-work detection, atomic claims |
 | [DeLM](https://arxiv.org/abs/2606.10662) | Shared context of typed entries, early publishing, peer visibility, workers adding tasks |
-| Gas City | Beads as the coordination layer between agents |
+| [Gas City](https://github.com/gastownhall/gascity) | Beads as the coordination layer between agents |
 
 No code from any of these projects is included. This project is not affiliated with or endorsed by them.
 
