@@ -32,7 +32,7 @@ epic_from() { sed -n 's/^EPIC=//p'; }
 bead_from() { sed -n 's/^CLAIMED \([^ ]*\) .*/\1/p'; }
 wt_from() { sed -n 's/^Worktree:  *//p'; }
 commit_in() { # commit_in DIR MESSAGE
-  git -C "$1" add -A && git -C "$1" commit -q -m "$2"
+  git -C "$1" add -- README.md bin lib tests && git -C "$1" commit -q -m "$2"
 }
 
 echo "== plan parsing and validation"
@@ -135,6 +135,15 @@ is "land refuses uncommitted changes" "$rc" 2
 echo "from task 1" >>"$W1/README.md"
 commit_in "$W1" "feat: upper"
 before=$(git rev-parse feature/textkit)
+printf '%s\n' 'bash tests/run.sh && echo generated > test-output.txt' >".superpowers/pplan/$E/test-cmd"
+out=$(sw land "$E.1" -m "upper with generated output" 2>&1); rc=$?
+is "land stops if testing dirties the worker" "$rc" 2
+check "test output survives" test -f "$W1/test-output.txt"
+is "dirty tests leave integration untouched" "$(git rev-parse feature/textkit)" "$before"
+if [ -f "$W1/test-output.txt" ] && [ "$(cat "$W1/test-output.txt")" = generated ]; then
+  rm "$W1/test-output.txt"
+fi
+printf '%s\n' 'bash tests/run.sh' >".superpowers/pplan/$E/test-cmd"
 out=$(sw land "$E.1" -m "upper command" 2>&1); rc=$?
 is "land succeeds" "$rc" 0
 has "land reports the range" "$out" "LANDED $E.1 ${before:0:10}.."

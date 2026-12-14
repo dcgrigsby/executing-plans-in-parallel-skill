@@ -576,6 +576,15 @@ acquire_lock() {
   trap release_lock EXIT
 }
 
+require_clean_worker() {
+  local dir="$1" expected="$2" changes
+  [ "$(git -C "$dir" branch --show-current)" = "$expected" ] ||
+    die "expected branch $expected in $dir. Check the worktree before proceeding."
+  changes=$(git -C "$dir" status --porcelain --untracked-files=normal) ||
+    die "could not check changes in $dir"
+  [ -z "$changes" ] || die "uncommitted changes in $dir. Inspect and preserve them before continuing."
+}
+
 cmd_land() {
   local bead="" summary="" allow_empty=0
   while [ $# -gt 0 ]; do
@@ -599,14 +608,15 @@ cmd_land() {
   test_cmd=$(cfg "$edir" test-cmd)
   [ -d "$wtdir" ] || die "worktree missing: $wtdir"
 
-  if [ -n "$(git -C "$wtdir" status --porcelain)" ]; then
-    die "uncommitted changes in $wtdir. Commit them (or remove stray files) before landing."
-  fi
+  require_clean_worker "$wtdir" "$branch"
   if [ "$allow_empty" -eq 0 ] && [ "$(git -C "$wtdir" rev-list --count "$integ..$branch")" = "0" ]; then
     die "$branch has no commits beyond $integ. Commit your work, or pass --empty if the task truly needed no change."
   fi
 
   acquire_lock "$edir" "$actor ($bead)"
+  require_clean_worker "$wtdir" "$branch"
+  [ "$(git -C "$integ_wt" branch --show-current)" = "$integ" ] ||
+    die "integration checkout is no longer on $integ"
 
   local before
   before=$(git -C "$MAIN" rev-parse "$integ")
@@ -621,6 +631,8 @@ EOF
     exit "$EX_CONFLICT"
   fi
 
+  local tested
+  tested=$(git -C "$wtdir" rev-parse HEAD)
   if [ -n "$test_cmd" ]; then
     local log="$edir/land-$bead.log"
     if ! (cd "$wtdir" && sh -c "$test_cmd") >"$log" 2>&1; then
@@ -634,7 +646,11 @@ EOF
     fi
   fi
 
-  if ! git -C "$integ_wt" merge -q --ff-only "$branch" >/dev/null 2>&1; then
+  # A successful test can still leave changes in the disposable checkout.
+  require_clean_worker "$wtdir" "$branch"
+  [ "$(git -C "$wtdir" rev-parse HEAD)" = "$tested" ] || die "worker moved during testing"
+  [ "$(git -C "$integ_wt" branch --show-current)" = "$integ" ] || die "integration checkout changed branches"
+  if ! git -C "$integ_wt" merge -q --ff-only "$tested" >/dev/null 2>&1; then
     release_lock
     die "could not fast-forward $integ in $integ_wt (uncommitted changes there?). Nothing was landed."
   fi
@@ -645,8 +661,11 @@ EOF
   BEADS_ACTOR=$actor bdm close "$bead" -r "DONE $range: $summary" >/dev/null
   BEADS_ACTOR=$actor bdm comment "$epic" "DONE [$bead] $range $summary" >/dev/null
   rm -f "$edir/claims/$bead"
-  git -C "$MAIN" worktree remove --force "$wtdir" >/dev/null 2>&1 || true
-  git -C "$MAIN" branch -q -D "$branch" >/dev/null 2>&1 || true
+  if git -C "$MAIN" worktree remove "$wtdir"; then
+    git -C "$MAIN" update-ref -d "refs/heads/$branch" "$tested" || echo "Branch changed, kept $branch" >&2
+  else
+    echo "Landed, but cleanup refused. Inspect $wtdir and $branch." >&2
+  fi
   release_lock
   echo "LANDED $bead $range on $integ"
 }
@@ -674,10 +693,12 @@ cmd_release() {
   integ=$(cfg "$edir" branch)
 
   if [ -d "$wtdir" ]; then
-    if [ -n "$(git -C "$wtdir" status --porcelain)" ] && [ "$discard" -eq 0 ]; then
-      die "uncommitted changes in $wtdir. Commit them as a checkpoint so the next worker can continue, or pass --discard to throw them away."
+    if [ "$discard" -eq 0 ]; then
+      require_clean_worker "$wtdir" "$branch"
+      git -C "$MAIN" worktree remove "$wtdir"
+    else
+      git -C "$MAIN" worktree remove --force "$wtdir"
     fi
-    git -C "$MAIN" worktree remove --force "$wtdir" >/dev/null 2>&1 || true
   fi
   local kept=""
   if git -C "$MAIN" show-ref --verify --quiet "refs/heads/$branch"; then
