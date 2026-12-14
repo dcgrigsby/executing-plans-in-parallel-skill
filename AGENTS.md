@@ -21,6 +21,8 @@ An agent skill that executes a Superpowers implementation plan with several work
 - **Landing is serialized with a lock directory, not `bd merge-slot`.** Rationale: `bd merge-slot acquire` (bd 1.3.4) exits 0 even when the slot is held.
 - **Tasks that name the same file are serialized automatically at `init`.** Rationale: prevents the commonest conflict without relying on the plan author.
 - **Every task must carry a `**Depends on:**` line; `init` refuses a plan without them.** Rationale: a mechanical check beats a prose reminder.
+- **Generated worker prompts pass `-C <repository>` on every command.** Rationale: a worker's shell may start in any directory; a live run on 2026-12-13 had a worker fail with "unknown epic" for exactly that reason.
+- **The repository folder is `executing-plans-in-parallel-skill`; the skill inside is `executing-plans-in-parallel`.** Dan's convention: a repository that holds a skill ends in `-skill`.
 - **Gas City is an optional runner, not a requirement.** Status: idea; routing a plan's beads through `gc sling` is untested.
 
 ## Testing a change
@@ -28,7 +30,12 @@ An agent skill that executes a Superpowers implementation plan with several work
 Run these before committing any change to `pplan`, `SKILL.md` or `worker-prompt.md`:
 
 1. `bash tests/run-tests.sh` must report `failed: 0`.
-2. For a change to `SKILL.md` or `worker-prompt.md`, run a live pass: build a scratch repo with `bash tests/fixtures/make-sample-repo.sh DIR`, run `pplan init docs/plans/textkit.md --test "bash tests/run.sh"` in it, start two or more fresh workers with `worker-prompt.md`, then check that every bead is closed, `bash tests/run.sh` passes on `feature/textkit`, and the shared context holds FACT or FAIL entries.
+2. For a change to `SKILL.md` or `worker-prompt.md`, run a live pass: build a scratch repo with `bash tests/fixtures/make-sample-repo.sh DIR`, run `pplan init docs/plans/textkit.md --test "bash tests/run.sh"` in it, start two or more fresh workers with `worker-prompt.md`, then check that every bead is closed, `bash tests/run.sh` passes on `feature/textkit`, and the shared context holds a DONE entry per task. FACT and FAIL entries appear only when a task leaves the worker a choice or a surprise; the `textkit` plan is fully specified, so expect none from it.
+
+## Verification record
+
+- 2026-12-13, Claude Sonnet subagents as workers, `textkit` plan: 5 of 5 tasks landed, tests green on `feature/textkit`, tasks 1 and 2 claimed in the same second by different workers, both `one` and `loop` modes used. Not exercised by a live run: a landing conflict, FACT/FAIL publishing, the controller's per-task review and `pplan add`, and any non-Claude worker. The script tests cover the first three mechanically.
+- 2026-12-13, baseline without the worker prompt (two agents given only the `bd` epic): both claimed atomically with `bd update --claim`, but both edited the one shared checkout, each saw the other's half-written files in its test runs, and neither shared anything beyond the claim.
 
 ## Conventions
 

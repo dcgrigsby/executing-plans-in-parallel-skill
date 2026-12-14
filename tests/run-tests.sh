@@ -106,7 +106,11 @@ has "brief shows peers" "$brief" "is working on"
 echo "== worker prompt"
 wp=$(sw worker-prompt "$E" codex-1 loop)
 has "worker prompt names the worker" "$wp" "You are worker **codex-1**"
-has "worker prompt carries the real script path and epic" "$wp" "scripts/pplan next $E --as codex-1 --wait 600"
+has "worker prompt carries the script path, repository and epic" "$wp" "scripts/pplan -C $R2 next $E --as codex-1 --wait 600"
+out=$(cd "$ROOT" && bash "$PPLAN" -C "$R2" status "$E" 2>&1); rc=$?
+is "-C works from outside the repository" "$rc" 0
+out=$(cd "$ROOT" && bash "$PPLAN" status "$E" 2>&1); rc=$?
+is "without -C, outside the repository fails clearly" "$rc" 2
 has "worker prompt sets the mode" "$wp" "Mode: **UNTIL DONE**"
 lacks "worker prompt leaves no placeholder" "$wp" "[PPLAN]"
 lacks "worker prompt omits the controller preamble" "$wp" "Do not fill it in by hand"

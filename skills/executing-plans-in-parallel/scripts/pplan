@@ -34,7 +34,7 @@ die() {
 
 usage() {
   cat <<'EOF'
-usage: pplan <command> [args]
+usage: pplan [-C REPO_DIR] <command> [args]
 
 Controller commands
   init PLAN_FILE [--test CMD] [--allow-default-branch]
@@ -451,7 +451,7 @@ cmd_worker_prompt() {
   script="$dir/scripts/$(basename "$0")"
   [ -f "$dir/worker-prompt.md" ] || die "worker-prompt.md not found beside scripts/"
   # Everything after the first '---' line is the prompt proper.
-  awk -v p="$script" -v e="$1" -v n="$2" -v m="$mode" '
+  awk -v p="$script -C $MAIN" -v e="$1" -v n="$2" -v m="$mode" '
     function sub_all(s, from, to,   i, out) {
       out = ""
       while ((i = index(s, from)) > 0) { out = out substr(s, 1, i - 1) to; s = substr(s, i + length(from)) }
@@ -679,6 +679,13 @@ cmd_finish() {
 
 # --- dispatch ---------------------------------------------------------------
 
+# -C DIR: act on the repository at DIR, like git -C. Generated worker prompts
+# use it so a worker's commands work whatever directory its shell starts in.
+if [ "${1:-}" = "-C" ]; then
+  [ $# -ge 2 ] || die "-C needs a directory"
+  cd "$2" || die "cannot enter directory: $2"
+  shift 2
+fi
 [ $# -ge 1 ] || { usage >&2; exit "$EX_USAGE"; }
 cmd=$1
 shift
