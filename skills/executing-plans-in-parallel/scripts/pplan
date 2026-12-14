@@ -625,8 +625,8 @@ cmd_land() {
     release_lock
     cat >&2 <<EOF
 CONFLICT: $branch does not rebase cleanly onto $integ. Nothing was landed.
-In $wtdir run:  git rebase $integ
-Resolve the conflicts keeping BOTH sides' intent, run the tests, then run land again.
+Stop and report the conflict. Keep $bead claimed and preserve $wtdir for review.
+Do not manually rebase, resolve or retry without explicit direction.
 EOF
     exit "$EX_CONFLICT"
   fi

@@ -17,7 +17,7 @@ A set of instructions plus one bash script, `pplan`. Any agent that can run a sh
 1. `pplan init` turns the plan into a Beads epic: one bead per task, with dependency edges. Tasks that name the same file are ordered automatically.
 2. Workers claim ready tasks atomically. Each works in its own git worktree, test-first.
 3. Workers publish short FACT and FAIL entries to a shared context as they learn things, and read it when they start.
-4. `pplan land` rebases a finished branch onto the plan's branch, runs the tests, and fast-forwards, one worker at a time behind a lock.
+4. `pplan land` rebases a finished branch onto the plan's branch, runs the tests, and fast-forwards, one worker at a time behind a lock. On a rebase conflict, the worker stops and keeps the claim, branch and worktree for review.
 5. The controller reviews what lands and files findings as new tasks in the same queue.
 
 Workers can be subagents of the controlling session, headless processes such as `claude -p` or `codex exec`, or agents in separate terminals, mixed in one run.
@@ -43,11 +43,12 @@ Tested on macOS only, against one small sample plan.
 
 | Covered | How |
 | --- | --- |
-| Plan parsing, dependency graph, claim races, landing conflicts, failing tests at landing, dead-worker recovery, missing Beads | 86 deterministic script tests (`bash tests/run-tests.sh`) |
+| Plan parsing, dependency graph, claim races, landing conflicts, failing tests at landing, dead-worker recovery, missing Beads | Deterministic script tests (`bash tests/run-tests.sh`) |
+| Two Codex workers completed five tasks. In a separate test, a worker stopped on a conflicting edit and preserved both commits. | Live runs |
 | A five-task plan run to completion by Claude workers | Live run |
 | The same plan shared by one Codex worker and one Claude worker | Live run |
 
-Not yet exercised by real agents: a landing conflict between two workers, a FAIL entry, and the controller's review of each landing. Larger plans, other agent products, Linux and Windows are untested.
+The live conflict test used a simulated peer edit. A FAIL entry and the controller's review of each landing still need live testing. Larger plans, other agent products, Linux and Windows are untested.
 
 ## Where the ideas come from
 

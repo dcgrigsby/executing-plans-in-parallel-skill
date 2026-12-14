@@ -69,11 +69,11 @@ bash [PPLAN] land <your-bead-id> -m "<what now exists that others can rely on>"
 Write the summary for a peer who will build on your work: the commands, functions or files that now exist, with the exact names. `land` rebases your branch onto the integration branch, runs the tests, merges, and closes your task. You never merge by hand.
 
 - **Exit 0 (`LANDED`):** done.
-- **Exit 20 (conflict):** a peer landed a change that overlaps yours. In your worktree run `git rebase <integration branch>`, resolve each conflict so that both changes survive, run the tests, then run `land` again.
+- **Exit 20 (conflict):** Stop even in loop mode. Keep the task claimed and the worktree intact. Report `RESULT: CONFLICT` with the branch, worktree and landing error under CONCERNS. Do not manually rebase, resolve, release, retry or claim more work. Wait for an explicit resolution decision.
 - **Exit 21 (tests failed):** your work breaks once combined with what peers landed. Read the output, fix it in your worktree, commit, run `land` again.
 - **Exit 22 (lock busy):** another worker is landing. Run `land` again.
 
-If you cannot finish (the task is wrong, blocked, or beyond you), do not leave it claimed. Commit what is worth keeping as a checkpoint, then:
+For blockers other than exit 20, commit what is worth keeping as a checkpoint, then release the task:
 
 ```
 bash [PPLAN] release <your-bead-id> -m "<why, and what the next worker should know>"
@@ -84,7 +84,7 @@ bash [PPLAN] release <your-bead-id> -m "<why, and what the next worker should kn
 Mode: **[MODE]**
 
 - **ONE TASK:** stop after your task lands or is released, and report.
-- **UNTIL DONE:** go back to step 1. Keep going until `next` exits 10 or 11.
+- **UNTIL DONE:** after landing or releasing, go back to step 1. Stop on a conflict.
 
 ## Report
 
@@ -93,7 +93,7 @@ End with exactly these lines, one set per task you held:
 ```
 WORKER: [NAME]
 TASK: <bead id>
-RESULT: LANDED | RELEASED | NOTHING READY | ALL DONE
+RESULT: LANDED | CONFLICT | RELEASED | NOTHING READY | ALL DONE
 RANGE: <the commit range land printed, or none>
 TESTS: <command you ran> -> <pass/fail counts as printed>
 PUBLISHED: <number of FACT and FAIL entries, or none>

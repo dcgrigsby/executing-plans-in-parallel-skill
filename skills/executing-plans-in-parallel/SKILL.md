@@ -39,7 +39,8 @@ Use superpowers:subagent-driven-development instead when `bd` is not installed, 
    A worker must be able to write to the repository's `.git` directory (worktrees, commits and landing all do). A sandboxed harness may deny that by default: Codex's `workspace-write` sandbox does, and needs `--add-dir <repository>/.git`. A worker that lacks the access exits `next` with code 23 and holds nothing; restart it with the access.
 5. **Each time a worker returns:**
    - Run `pplan status EPIC`.
-   - If its task is still listed under "In progress", it died holding it: `pplan release BEAD -m "worker returned without landing"`.
+   - On `RESULT: CONFLICT` or exit 20, preserve the claim, branch and worktree. Stop dispatching new tasks and report the conflict to the user for a decision. Never resolve it by guesswork or automatically release or retry it.
+   - For any other task still listed under "In progress", check why the worker stopped. Only after confirming the worker is gone and no conflict is pending, run `pplan release BEAD -m "worker returned without landing"`.
    - If it landed, dispatch a reviewer for the commit range in its report, using superpowers:subagent-driven-development's `task-reviewer-prompt.md`. File each finding that must be fixed as a new task: `pplan add EPIC "title" --body-file FILE --from BEAD`. Do not fix it yourself.
    - While "Ready to claim" lists a task and fewer than your worker count are running, start another worker.
 6. **Finish.** When `status` shows nothing open or in progress: `pplan finish EPIC`, run the full tests yourself, dispatch the final whole-branch review (superpowers:requesting-code-review), then use superpowers:finishing-a-development-branch.

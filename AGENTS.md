@@ -36,6 +36,8 @@ Run these before committing any change to `pplan`, `SKILL.md` or `worker-prompt.
 
 ## Verification record
 
+- 2026-12-13, conflict handling. Exit 20 pauses the worker and preserves the claim so the controller can seek a decision. Two Codex workers completed all five textkit tasks with five DONE entries and green tests. In a second scratch repo a loop worker encountered a competing README edit, reported CONFLICT and stopped. Verified both commits, the clean worker checkout and the held claim. The deterministic suite passed 96 checks.
+
 - 2026-12-13, Claude Sonnet subagents as workers, `textkit` plan: 5 of 5 tasks landed, tests green on `feature/textkit`, tasks 1 and 2 claimed in the same second by different workers, both `one` and `loop` modes used. Still not exercised by any live run: a landing conflict, FAIL publishing, and the controller's per-task review with `pplan add`. The script tests cover those mechanically.
 - 2026-12-13, mixed harnesses, `textkit` plan: one Codex worker (`codex exec -s workspace-write --add-dir <repo>/.git`, gpt-6.2-sol) and one Claude Sonnet subagent, both in `loop` mode. 5 of 5 tasks landed, interleaved (Codex took tasks 2 and 4, Claude 1, 3 and 5), tests green. Codex published three FACT entries and the Claude worker cited one of them. Without `--add-dir`, Codex could not create a worktree at all.
 - 2026-12-13, baseline without the worker prompt (two agents given only the `bd` epic): both claimed atomically with `bd update --claim`, but both edited the one shared checkout, each saw the other's half-written files in its test runs, and neither shared anything beyond the claim.

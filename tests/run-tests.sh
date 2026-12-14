@@ -112,6 +112,9 @@ is "-C works from outside the repository" "$rc" 0
 out=$(cd "$ROOT" && bash "$PPLAN" status "$E" 2>&1); rc=$?
 is "without -C, outside the repository fails clearly" "$rc" 2
 has "worker prompt sets the mode" "$wp" "Mode: **UNTIL DONE**"
+has "conflict overrides loop mode" "$wp" "Stop even in loop mode"
+has "conflicted worker reports a held task" "$wp" "RESULT: CONFLICT"
+lacks "worker never starts a manual rebase" "$wp" "git rebase "
 lacks "worker prompt leaves no placeholder" "$wp" "[PPLAN]"
 lacks "worker prompt omits the controller preamble" "$wp" "Do not fill it in by hand"
 out=$(sw worker-prompt "$E" w1 sometimes 2>&1); is "worker prompt rejects an unknown mode" "$?" 2
@@ -161,12 +164,18 @@ printf '#!/usr/bin/env bash\n[ "$(printf "a b\\n" | bash bin/count)" = "2" ]\n' 
 echo "from task 2" >>"$W2/README.md" # collides with task 1's README line
 commit_in "$W2" "feat: count"
 tip=$(git rev-parse feature/textkit)
+worker_tip=$(git -C "$W2" rev-parse HEAD)
 out=$(sw land "$E.2" -m "count command" 2>&1); rc=$?
 is "land reports a rebase conflict" "$rc" 20
-has "conflict message says what to do" "$out" "git rebase feature/textkit"
+has "conflict message says what to do" "$out" "Stop and report"
+has "conflict identifies the worker" "$out" "$W2"
+lacks "conflict does not recommend rebasing" "$out" "git rebase "
+is "worker commit survives" "$(git -C "$W2" rev-parse HEAD)" "$worker_tip"
+has "claim survives until review" "$(sw status "$E")" "$E.2  held by"
 is "conflict lands nothing" "$(git rev-parse feature/textkit)" "$tip"
 check "conflict releases the lock" test ! -d "$R2/.superpowers/pplan/$E/land.lock"
 is "conflict leaves the worktree clean" "$(git -C "$W2" status --porcelain | wc -l | tr -d ' ')" 0
+# Simulate a maintainer's explicit resolution in the disposable fixture.
 git -C "$W2" rebase -q feature/textkit >/dev/null 2>&1
 printf '# textkit\n\nSmall text utilities.\nfrom task 1\nfrom task 2\n' >"$W2/README.md"
 git -C "$W2" add README.md && GIT_EDITOR=true git -C "$W2" rebase --continue >/dev/null 2>&1
