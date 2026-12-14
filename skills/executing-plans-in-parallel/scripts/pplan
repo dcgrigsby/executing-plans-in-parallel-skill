@@ -1,0 +1,659 @@
+#!/usr/bin/env bash
+# pplan — coordination commands for executing-plans-in-parallel.
+#
+# One implementation plan becomes one Beads epic; each plan task becomes a
+# child bead with dependency edges. Workers claim ready beads atomically, work
+# in their own git worktree, share findings as comments on the epic, and land
+# their branch on the plan's integration branch one at a time.
+#
+# Everything a harness needs is here and in `bd` and `git`: no hooks, no MCP
+# server, no subagent API. Any agent that can run a shell command can be a
+# worker. Shell state is not assumed to persist between calls, so every
+# command takes the epic or bead ID and recovers the rest from disk.
+#
+# State lives in <main checkout>/.superpowers/pplan/<epic>/ (self-ignored),
+# not under .git/, because some harnesses deny agent writes there.
+#
+# Written for bash 3.2 (macOS default): no associative arrays, no mapfile.
+set -euo pipefail
+
+PROG=pplan
+
+# Exit codes callers branch on.
+EX_USAGE=2
+EX_NOTHING_READY=10 # work remains but none is claimable right now
+EX_ALL_DONE=11      # every task bead under the epic is closed
+EX_CONFLICT=20      # rebase onto the integration branch conflicted
+EX_TEST_FAILED=21   # the plan's test command failed after rebasing
+EX_LOCK_TIMEOUT=22  # another worker held the landing lock too long
+
+die() {
+  echo "$PROG: $1" >&2
+  exit "${2:-$EX_USAGE}"
+}
+
+usage() {
+  cat <<'EOF'
+usage: pplan <command> [args]
+
+Controller commands
+  init PLAN_FILE [--test CMD] [--allow-default-branch]
+        Turn a plan into an epic with one bead per task. Prints the epic ID.
+        Idempotent: a second run for the same plan prints the same epic.
+  status EPIC
+        Tasks by state, who holds what, and what is ready.
+  add EPIC TITLE --body-file FILE [--deps ID,ID] [--from BEAD]
+        File new work under the epic (discovered work, review findings).
+  release BEAD [-m WHY] [--discard]
+        Return a claimed bead to the queue (dead or stuck worker).
+  finish EPIC
+        Verify every task is closed, close the epic, prune worktrees.
+
+Worker commands
+  next EPIC [--as NAME]
+        Atomically claim the next ready task and create its worktree.
+        Prints the brief. Exit 10: nothing ready yet. Exit 11: all done.
+  context EPIC
+        Print the shared context (FACT / FAIL / DONE entries).
+  note BEAD fact|fail TEXT
+        Publish a finding to the shared context.
+  land BEAD -m SUMMARY [--empty]
+        Rebase onto the integration branch, run the plan's test command,
+        fast-forward the integration branch, close the bead.
+        Exit 20: rebase conflict. Exit 21: tests failed. Exit 22: lock busy.
+EOF
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+# --- locations --------------------------------------------------------------
+
+MAIN=""
+BASE=""
+
+locate() {
+  need git
+  need bd
+  local common
+  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) ||
+    die "not inside a git repository"
+  MAIN=$(dirname "$common")
+  BASE="$MAIN/.superpowers/pplan"
+}
+
+ensure_base() {
+  mkdir -p "$BASE"
+  # Create-only, like sdd-workspace: a repo may commit its own .gitignore here.
+  [ -e "$BASE/.gitignore" ] || printf '*\n' >"$BASE/.gitignore"
+}
+
+# All bd calls run from the main checkout so every worktree sees one database.
+bdm() {
+  (cd "$MAIN" && command bd "$@")
+}
+
+# Top-level "id" values from bd's indented JSON array output.
+json_ids() {
+  sed -n 's/^    "id": "\([^"]*\)".*/\1/p'
+}
+
+epic_dir() {
+  local d="$BASE/$1"
+  [ -d "$d" ] || die "unknown epic: $1 (no state at $d; run 'pplan init' first)"
+  printf '%s\n' "$d"
+}
+
+epic_of() {
+  # Task beads are children of the epic: <epic>.<n>
+  case "$1" in
+    *.*) printf '%s\n' "${1%.*}" ;;
+    *) die "not a task bead ID: $1" ;;
+  esac
+}
+
+cfg() {
+  # cfg EPIC_DIR KEY
+  local f="$1/$2"
+  [ -f "$f" ] && cat "$f" || true
+}
+
+count_status() {
+  # count_status EPIC STATUS[,STATUS]
+  bdm list --parent "$1" --type task --status "$2" --limit 0 --json 2>/dev/null |
+    json_ids | grep -c . || true
+}
+
+# --- init -------------------------------------------------------------------
+
+# Split a plan into per-task files. Fence-aware: headings inside code fences
+# (plans embed markdown) do not start a task.
+parse_plan() {
+  # parse_plan PLAN OUTDIR
+  awk -v out="$2" '
+    function fence_len(s,   m) {
+      if (match(s, /^[ \t]*(```+|~~~+)/)) {
+        m = substr(s, RSTART, RLENGTH); gsub(/[ \t]/, "", m); return length(m)
+      }
+      return 0
+    }
+    BEGIN { cur = out "/header.md"; n = 0; infence = 0; infiles = 0 }
+    {
+      fl = fence_len($0)
+      if (infence) {
+        if (fl >= infence && $0 ~ /^[ \t]*(```+|~~~+)[ \t]*$/) infence = 0
+        print > cur; next
+      }
+      if (fl) { infence = fl; infiles = 0; print > cur; next }
+
+      if (match($0, /^### Task [0-9]+/)) {
+        num = substr($0, RSTART + 9, RLENGTH - 9)
+        title = $0; sub(/^### Task [0-9]+[:. -]*/, "", title)
+        n = num; cur = out "/task-" n ".md"; infiles = 0
+        print n >> (out "/order")
+        print title > (out "/task-" n ".title")
+        print > cur; next
+      }
+      if ($0 ~ /^#{1,2} / && n) { cur = out "/trailer.md"; n = 0; infiles = 0 }
+      if (n) {
+        if ($0 ~ /^\*\*Depends on:\*\*/) {
+          line = $0; sub(/^\*\*Depends on:\*\*/, "", line)
+          print "" > (out "/task-" n ".deps")
+          while (match(line, /[0-9]+/)) {
+            print substr(line, RSTART, RLENGTH) >> (out "/task-" n ".deps")
+            line = substr(line, RSTART + RLENGTH)
+          }
+        }
+        if ($0 ~ /^\*\*Files:\*\*/) { infiles = 1; print > cur; next }
+        if (infiles) {
+          if ($0 ~ /^[ \t]*- [A-Za-z]+: `/) {
+            p = $0; sub(/^[^`]*`/, "", p); sub(/`.*$/, "", p)
+            sub(/:[0-9][0-9,-]*$/, "", p)
+            print p >> (out "/task-" n ".files")
+          } else if ($0 !~ /^[ \t]*$/) infiles = 0
+        }
+      }
+      print > cur
+    }
+  ' "$1"
+}
+
+cmd_init() {
+  local plan="" test_cmd="" allow_default=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --test) [ $# -ge 2 ] || die "--test needs a command"; test_cmd=$2; shift 2 ;;
+      --allow-default-branch) allow_default=1; shift ;;
+      -*) die "init: unknown option $1" ;;
+      *) [ -z "$plan" ] || die "init: one plan file only"; plan=$1; shift ;;
+    esac
+  done
+  [ -n "$plan" ] || die "usage: pplan init PLAN_FILE [--test CMD]"
+  [ -f "$plan" ] || die "no such plan file: $plan"
+  locate
+  ensure_base
+
+  local plan_abs
+  plan_abs="$(CDPATH='' cd -- "$(dirname "$plan")" && pwd -P)/$(basename "$plan")"
+
+  # Idempotent: one epic per plan file.
+  local d
+  for d in "$BASE"/*/; do
+    [ -f "${d}plan-path" ] || continue
+    if [ "$(cat "${d}plan-path")" = "$plan_abs" ]; then
+      echo "Plan already has an epic; reusing it." >&2
+      echo "EPIC=$(basename "$d")"
+      return 0
+    fi
+  done
+
+  local branch wt
+  branch=$(git symbolic-ref --quiet --short HEAD) ||
+    die "detached HEAD: check out the plan's branch first"
+  wt=$(git rev-parse --show-toplevel)
+  if [ "$allow_default" -eq 0 ]; then
+    case "$branch" in
+      main | master | trunk | develop)
+        die "refusing to integrate onto '$branch'. Create the plan's branch or worktree first (superpowers:using-git-worktrees), or pass --allow-default-branch with your human partner's consent."
+        ;;
+    esac
+  fi
+
+  local tmp
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/pplan-init.XXXXXX")
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" EXIT
+  parse_plan "$plan" "$tmp"
+  [ -s "$tmp/order" ] || die "no '### Task N: ...' headings found in $plan"
+
+  # Validate before creating anything.
+  local n dep missing="" bad=""
+  while read -r n; do
+    [ -f "$tmp/task-$n.deps" ] || missing="$missing $n"
+  done <"$tmp/order"
+  [ -z "$missing" ] || die "tasks missing a '**Depends on:**' line:$missing
+Every task must declare its prerequisites, e.g. '**Depends on:** none' or '**Depends on:** Task 1, Task 3'. A task depends on another when it needs that task's code to exist, not because it is listed later."
+  while read -r n; do
+    while read -r dep; do
+      [ -n "$dep" ] || continue
+      [ "$dep" != "$n" ] || bad="$bad Task $n depends on itself;"
+      grep -qx "$dep" "$tmp/order" || bad="$bad Task $n depends on missing Task $dep;"
+    done <"$tmp/task-$n.deps"
+  done <"$tmp/order"
+  [ -z "$bad" ] || die "bad dependencies:$bad"
+  if [ "$(sort "$tmp/order" | uniq -d | wc -l | tr -d ' ')" != "0" ]; then
+    die "duplicate task numbers in $plan"
+  fi
+
+  if ! bdm where >/dev/null 2>&1; then
+    echo "No Beads database here; creating one in stealth mode (kept out of git)." >&2
+    bdm init --stealth --non-interactive -q >&2
+  fi
+
+  local title epic
+  title=$(sed -n 's/^# \(.*\)$/\1/p' "$tmp/header.md" 2>/dev/null | head -1)
+  [ -n "$title" ] || title=$(basename "$plan" .md)
+  [ -s "$tmp/header.md" ] || echo "Plan: $plan_abs" >"$tmp/header.md"
+  epic=$(bdm create "$title" -t epic --body-file "$tmp/header.md" --silent)
+  [ -n "$epic" ] || die "bd did not return an epic ID"
+
+  local edir="$BASE/$epic" id t
+  mkdir -p "$edir/claims"
+  : >"$edir/tasks.tsv"
+  while read -r n; do
+    t=$(cat "$tmp/task-$n.title")
+    id=$(bdm create "Task $n: $t" -t task --parent "$epic" \
+      --body-file "$tmp/task-$n.md" --silent)
+    [ -n "$id" ] || die "bd did not return an ID for Task $n"
+    printf '%s\t%s\t%s\n' "$n" "$id" "$t" >>"$edir/tasks.tsv"
+  done <"$tmp/order"
+
+  bead_for() { awk -F'\t' -v n="$1" '$1 == n { print $2 }' "$edir/tasks.tsv"; }
+
+  # Declared dependencies.
+  while read -r n; do
+    while read -r dep; do
+      [ -n "$dep" ] || continue
+      bdm dep add "$(bead_for "$n")" "$(bead_for "$dep")" >/dev/null
+    done <"$tmp/task-$n.deps"
+  done <"$tmp/order"
+
+  # Two tasks that touch the same file never run at once: the later one waits.
+  local a b shared
+  : >"$edir/serialized"
+  while read -r a; do
+    [ -f "$tmp/task-$a.files" ] || continue
+    while read -r b; do
+      [ "$b" -gt "$a" ] || continue
+      [ -f "$tmp/task-$b.files" ] || continue
+      shared=$(sort -u "$tmp/task-$a.files" | comm -12 - <(sort -u "$tmp/task-$b.files") | head -1)
+      [ -n "$shared" ] || continue
+      grep -qx "$a" "$tmp/task-$b.deps" && continue
+      grep -qx "$b" "$tmp/task-$a.deps" && continue
+      if bdm dep add "$(bead_for "$b")" "$(bead_for "$a")" >/dev/null 2>&1; then
+        echo "Task $b waits for Task $a (both touch $shared)" >>"$edir/serialized"
+      else
+        echo "Task $a and Task $b both touch $shared but are already ordered" >>"$edir/serialized"
+      fi
+    done <"$tmp/order"
+  done <"$tmp/order"
+
+  printf '%s\n' "$plan_abs" >"$edir/plan-path"
+  printf '%s\n' "$branch" >"$edir/branch"
+  printf '%s\n' "$wt" >"$edir/worktree"
+  printf '%s\n' "$test_cmd" >"$edir/test-cmd"
+
+  {
+    echo "Epic $epic: $title"
+    echo "Integration branch: $branch (in $wt)"
+    [ -n "$test_cmd" ] && echo "Test command at landing: $test_cmd"
+    [ -n "$test_cmd" ] || echo "No test command: landing will not run tests. Pass --test to set one."
+    [ -s "$edir/serialized" ] && { echo "Serialized for shared files:"; sed 's/^/  /' "$edir/serialized"; }
+    bdm swarm validate "$epic" 2>&1 || true
+  } >&2
+  echo "EPIC=$epic"
+}
+
+# --- status / context -------------------------------------------------------
+
+cmd_status() {
+  [ $# -eq 1 ] || die "usage: pplan status EPIC"
+  locate
+  local epic=$1 edir
+  edir=$(epic_dir "$epic")
+  echo "Epic $epic  branch $(cfg "$edir" branch)"
+  echo "closed: $(count_status "$epic" closed)  in progress: $(count_status "$epic" in_progress)  open: $(count_status "$epic" open)"
+  echo
+  echo "In progress:"
+  local f any=0
+  for f in "$edir"/claims/*; do
+    [ -f "$f" ] || continue
+    any=1
+    echo "  $(basename "$f")  held by $(cat "$f")"
+  done
+  [ "$any" -eq 1 ] || echo "  (none)"
+  echo
+  echo "Ready to claim:"
+  bdm ready --parent "$epic" --type task --unassigned --limit 0 --json 2>/dev/null |
+    json_ids | sed 's/^/  /' | grep . || echo "  (none)"
+}
+
+cmd_context() {
+  [ $# -eq 1 ] || die "usage: pplan context EPIC"
+  locate
+  epic_dir "$1" >/dev/null
+  bdm comments "$1"
+}
+
+# --- next -------------------------------------------------------------------
+
+cmd_next() {
+  local epic="" actor=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --as) [ $# -ge 2 ] || die "--as needs a name"; actor=$2; shift 2 ;;
+      -*) die "next: unknown option $1" ;;
+      *) [ -z "$epic" ] || die "next: one epic only"; epic=$1; shift ;;
+    esac
+  done
+  [ -n "$epic" ] || die "usage: pplan next EPIC [--as NAME]"
+  locate
+  local edir
+  edir=$(epic_dir "$epic")
+  [ -n "$actor" ] || actor="worker-$$-$(date +%s)"
+
+  local bead
+  bead=$(BEADS_ACTOR=$actor bdm ready --parent "$epic" --type task --unassigned \
+    --claim --json 2>/dev/null | json_ids | head -1) || true
+
+  if [ -z "$bead" ]; then
+    local remaining
+    remaining=$(count_status "$epic" open,in_progress,blocked,deferred)
+    if [ "$remaining" = "0" ]; then
+      echo "ALL DONE: every task under $epic is closed."
+      exit "$EX_ALL_DONE"
+    fi
+    echo "NOTHING READY: $remaining task(s) remain but none is claimable until work in progress lands."
+    exit "$EX_NOTHING_READY"
+  fi
+
+  local branch wtdir integ
+  integ=$(cfg "$edir" branch)
+  branch="pplan/$bead"
+  wtdir="$edir/wt/$bead"
+  mkdir -p "$edir/wt" "$edir/claims"
+  if [ -d "$wtdir" ]; then
+    : # a re-claim after a crash: keep the files that are there
+  elif git -C "$MAIN" show-ref --verify --quiet "refs/heads/$branch"; then
+    git -C "$MAIN" worktree add -q "$wtdir" "$branch" >&2 # resume a released checkpoint
+  else
+    git -C "$MAIN" worktree add -q "$wtdir" -b "$branch" "$integ" >&2
+  fi
+  printf '%s\n' "$actor" >"$edir/claims/$bead"
+
+  local script
+  script="$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+  cat <<EOF
+CLAIMED $bead as $actor
+
+Worktree:  $wtdir
+Branch:    $branch  (from $integ)
+Tests:     $(t=$(cfg "$edir" test-cmd); [ -n "$t" ] && echo "$t" || echo "(none configured)")
+
+Do every edit, test and commit inside the worktree above.
+Publish findings:  bash $script note $bead fact|fail "..."
+When committed:    bash $script land $bead -m "one-line summary"
+If you must stop:  bash $script release $bead -m "why"
+
+===== TASK =====
+EOF
+  bdm show "$bead"
+  echo
+  echo "===== SHARED CONTEXT (read before starting) ====="
+  bdm comments "$epic" 2>/dev/null || true
+  echo
+  echo "===== PEERS ====="
+  local f any=0
+  for f in "$edir"/claims/*; do
+    [ -f "$f" ] || continue
+    [ "$(basename "$f")" != "$bead" ] || continue
+    any=1
+    echo "  $(cat "$f") is working on $(basename "$f")"
+  done
+  [ "$any" -eq 1 ] || echo "  (no other task in progress)"
+}
+
+# --- note / add -------------------------------------------------------------
+
+claim_actor() {
+  # claim_actor EPIC_DIR BEAD
+  local f="$1/claims/$2"
+  [ -f "$f" ] || die "$2 is not claimed through pplan (no claim record)"
+  cat "$f"
+}
+
+cmd_note() {
+  [ $# -eq 3 ] || die "usage: pplan note BEAD fact|fail TEXT"
+  locate
+  local bead=$1 kind text=$3 epic edir actor
+  kind=$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')
+  case "$kind" in FACT | FAIL) ;; *) die "note kind must be fact or fail" ;; esac
+  epic=$(epic_of "$bead")
+  edir=$(epic_dir "$epic")
+  actor=$(claim_actor "$edir" "$bead")
+  BEADS_ACTOR=$actor bdm comment "$epic" "$kind [$bead] $text" >/dev/null
+  echo "Published $kind to $epic."
+}
+
+cmd_add() {
+  local epic="" title="" body="" deps="" from=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --body-file) body=$2; shift 2 ;;
+      --deps) deps=$2; shift 2 ;;
+      --from) from=$2; shift 2 ;;
+      -*) die "add: unknown option $1" ;;
+      *)
+        if [ -z "$epic" ]; then epic=$1; elif [ -z "$title" ]; then title=$1; else die "add: too many arguments"; fi
+        shift
+        ;;
+    esac
+  done
+  [ -n "$epic" ] && [ -n "$title" ] && [ -n "$body" ] ||
+    die "usage: pplan add EPIC TITLE --body-file FILE [--deps ID,ID] [--from BEAD]"
+  [ -f "$body" ] || die "no such body file: $body"
+  locate
+  epic_dir "$epic" >/dev/null
+  local body_abs id d
+  body_abs="$(CDPATH='' cd -- "$(dirname "$body")" && pwd -P)/$(basename "$body")"
+  id=$(bdm create "$title" -t task --parent "$epic" --body-file "$body_abs" --silent)
+  [ -n "$id" ] || die "bd did not return an ID"
+  if [ -n "$deps" ]; then
+    for d in $(printf '%s' "$deps" | tr ',' ' '); do
+      bdm dep add "$id" "$d" >/dev/null
+    done
+  fi
+  [ -z "$from" ] || bdm dep add "$id" "$from" --type discovered-from >/dev/null 2>&1 || true
+  echo "ADDED $id"
+}
+
+# --- land -------------------------------------------------------------------
+
+LOCK=""
+release_lock() {
+  [ -n "$LOCK" ] && [ -d "$LOCK" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"
+  LOCK=""
+}
+
+acquire_lock() {
+  # acquire_lock EPIC_DIR HOLDER
+  local lock="$1/land.lock" waited=0 limit=${PPLAN_LOCK_WAIT:-900} pid
+  while ! mkdir "$lock" 2>/dev/null; do
+    pid=$(cat "$lock/pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+      echo "Landing lock held by dead process $pid; taking it over." >&2
+      rm -rf "$lock"
+      continue
+    fi
+    if [ "$waited" -ge "$limit" ]; then
+      echo "Landing lock still held by $(cat "$lock/holder" 2>/dev/null || echo unknown) after ${limit}s." >&2
+      exit "$EX_LOCK_TIMEOUT"
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+  printf '%s\n' "$$" >"$lock/pid"
+  printf '%s\n' "$2" >"$lock/holder"
+  LOCK=$lock
+  trap release_lock EXIT
+}
+
+cmd_land() {
+  local bead="" summary="" allow_empty=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -m) [ $# -ge 2 ] || die "-m needs a summary"; summary=$2; shift 2 ;;
+      --empty) allow_empty=1; shift ;;
+      -*) die "land: unknown option $1" ;;
+      *) [ -z "$bead" ] || die "land: one bead only"; bead=$1; shift ;;
+    esac
+  done
+  [ -n "$bead" ] && [ -n "$summary" ] || die "usage: pplan land BEAD -m SUMMARY [--empty]"
+  locate
+  local epic edir actor wtdir branch integ integ_wt test_cmd
+  epic=$(epic_of "$bead")
+  edir=$(epic_dir "$epic")
+  actor=$(claim_actor "$edir" "$bead")
+  wtdir="$edir/wt/$bead"
+  branch="pplan/$bead"
+  integ=$(cfg "$edir" branch)
+  integ_wt=$(cfg "$edir" worktree)
+  test_cmd=$(cfg "$edir" test-cmd)
+  [ -d "$wtdir" ] || die "worktree missing: $wtdir"
+
+  if [ -n "$(git -C "$wtdir" status --porcelain)" ]; then
+    die "uncommitted changes in $wtdir. Commit them (or remove stray files) before landing."
+  fi
+  if [ "$allow_empty" -eq 0 ] && [ "$(git -C "$wtdir" rev-list --count "$integ..$branch")" = "0" ]; then
+    die "$branch has no commits beyond $integ. Commit your work, or pass --empty if the task truly needed no change."
+  fi
+
+  acquire_lock "$edir" "$actor ($bead)"
+
+  local before
+  before=$(git -C "$MAIN" rev-parse "$integ")
+  if ! git -C "$wtdir" rebase -q "$integ" >/dev/null 2>&1; then
+    git -C "$wtdir" rebase --abort >/dev/null 2>&1 || true
+    release_lock
+    cat >&2 <<EOF
+CONFLICT: $branch does not rebase cleanly onto $integ. Nothing was landed.
+In $wtdir run:  git rebase $integ
+Resolve the conflicts keeping BOTH sides' intent, run the tests, then run land again.
+EOF
+    exit "$EX_CONFLICT"
+  fi
+
+  if [ -n "$test_cmd" ]; then
+    local log="$edir/land-$bead.log"
+    if ! (cd "$wtdir" && sh -c "$test_cmd") >"$log" 2>&1; then
+      release_lock
+      {
+        echo "TESTS FAILED after rebasing onto $integ. Nothing was landed."
+        echo "Command: $test_cmd   (full log: $log)"
+        tail -n 40 "$log"
+      } >&2
+      exit "$EX_TEST_FAILED"
+    fi
+  fi
+
+  if ! git -C "$integ_wt" merge -q --ff-only "$branch" >/dev/null 2>&1; then
+    release_lock
+    die "could not fast-forward $integ in $integ_wt (uncommitted changes there?). Nothing was landed."
+  fi
+  local after
+  after=$(git -C "$MAIN" rev-parse "$integ")
+
+  local range="${before:0:10}..${after:0:10}"
+  BEADS_ACTOR=$actor bdm close "$bead" -r "DONE $range: $summary" >/dev/null
+  BEADS_ACTOR=$actor bdm comment "$epic" "DONE [$bead] $range $summary" >/dev/null
+  rm -f "$edir/claims/$bead"
+  git -C "$MAIN" worktree remove --force "$wtdir" >/dev/null 2>&1 || true
+  git -C "$MAIN" branch -q -D "$branch" >/dev/null 2>&1 || true
+  release_lock
+  echo "LANDED $bead $range on $integ"
+}
+
+# --- release / finish -------------------------------------------------------
+
+cmd_release() {
+  local bead="" why="released" discard=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -m) [ $# -ge 2 ] || die "-m needs a reason"; why=$2; shift 2 ;;
+      --discard) discard=1; shift ;;
+      -*) die "release: unknown option $1" ;;
+      *) [ -z "$bead" ] || die "release: one bead only"; bead=$1; shift ;;
+    esac
+  done
+  [ -n "$bead" ] || die "usage: pplan release BEAD [-m WHY] [--discard]"
+  locate
+  local epic edir actor wtdir branch integ
+  epic=$(epic_of "$bead")
+  edir=$(epic_dir "$epic")
+  actor=$(claim_actor "$edir" "$bead")
+  wtdir="$edir/wt/$bead"
+  branch="pplan/$bead"
+  integ=$(cfg "$edir" branch)
+
+  if [ -d "$wtdir" ]; then
+    if [ -n "$(git -C "$wtdir" status --porcelain)" ] && [ "$discard" -eq 0 ]; then
+      die "uncommitted changes in $wtdir. Commit them as a checkpoint so the next worker can continue, or pass --discard to throw them away."
+    fi
+    git -C "$MAIN" worktree remove --force "$wtdir" >/dev/null 2>&1 || true
+  fi
+  local kept=""
+  if git -C "$MAIN" show-ref --verify --quiet "refs/heads/$branch"; then
+    if [ "$(git -C "$MAIN" rev-list --count "$integ..$branch")" = "0" ]; then
+      git -C "$MAIN" branch -q -D "$branch" >/dev/null 2>&1 || true
+    else
+      kept=" Checkpoint commits kept on $branch."
+    fi
+  fi
+  BEADS_ACTOR=$actor bdm unclaim "$bead" >/dev/null 2>&1 ||
+    bdm unclaim "$bead" --force >/dev/null
+  BEADS_ACTOR=$actor bdm comment "$epic" "FAIL [$bead] released by $actor: $why.$kept" >/dev/null
+  rm -f "$edir/claims/$bead"
+  echo "RELEASED $bead.$kept"
+}
+
+cmd_finish() {
+  [ $# -eq 1 ] || die "usage: pplan finish EPIC"
+  locate
+  local epic=$1 edir remaining
+  edir=$(epic_dir "$epic")
+  remaining=$(count_status "$epic" open,in_progress,blocked,deferred)
+  [ "$remaining" = "0" ] || die "$remaining task(s) under $epic are not closed. Run 'pplan status $epic'."
+  bdm close "$epic" -r "All tasks landed on $(cfg "$edir" branch)" >/dev/null 2>&1 || true
+  git -C "$MAIN" worktree prune
+  echo "FINISHED $epic: all tasks landed on $(cfg "$edir" branch)."
+}
+
+# --- dispatch ---------------------------------------------------------------
+
+[ $# -ge 1 ] || { usage >&2; exit "$EX_USAGE"; }
+cmd=$1
+shift
+case "$cmd" in
+  init) cmd_init "$@" ;;
+  status) cmd_status "$@" ;;
+  context) cmd_context "$@" ;;
+  next) cmd_next "$@" ;;
+  note) cmd_note "$@" ;;
+  add) cmd_add "$@" ;;
+  land) cmd_land "$@" ;;
+  release) cmd_release "$@" ;;
+  finish) cmd_finish "$@" ;;
+  -h | --help | help) usage ;;
+  *) usage >&2; die "unknown command: $cmd" ;;
+esac
