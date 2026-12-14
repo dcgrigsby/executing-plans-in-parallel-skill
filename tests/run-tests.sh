@@ -103,6 +103,15 @@ brief=$(cat "$ROOT"/next*.out)
 has "brief includes the task text" "$brief" "Write the failing test"
 has "brief shows peers" "$brief" "is working on"
 
+echo "== worker prompt"
+wp=$(sw worker-prompt "$E" codex-1 loop)
+has "worker prompt names the worker" "$wp" "You are worker **codex-1**"
+has "worker prompt carries the real script path and epic" "$wp" "scripts/pplan next $E --as codex-1 --wait 600"
+has "worker prompt sets the mode" "$wp" "Mode: **UNTIL DONE**"
+lacks "worker prompt leaves no placeholder" "$wp" "[PPLAN]"
+lacks "worker prompt omits the controller preamble" "$wp" "Do not fill it in by hand"
+out=$(sw worker-prompt "$E" w1 sometimes 2>&1); is "worker prompt rejects an unknown mode" "$?" 2
+
 echo "== shared context"
 sw note "$E.1" fact "upper uses tr; no helper needed" >/dev/null
 sw note "$E.2" fail "wc -w pads its output on macOS; trim it" >/dev/null
@@ -162,18 +171,23 @@ out=$(sw land "$E.3" -m "reverse" 2>&1); rc=$?
 is "land reports failing tests" "$rc" 21
 has "failure shows test output" "$out" "FAIL tests/test_reverse.sh"
 is "failing tests land nothing" "$(git rev-parse feature/textkit)" "$tip"
-printf '#!/usr/bin/env bash\n. "$(dirname "$0")/../lib/common.sh"\nrev\n' >"$W3/bin/reverse"
-printf '#!/usr/bin/env bash\n[ "$(printf "ab\\n" | bash bin/reverse)" = "ba" ]\n' >"$W3/tests/test_reverse.sh"
-commit_in "$W3" "feat: reverse"
 mkdir "$R2/.superpowers/pplan/$E/land.lock"
 echo 999999 >"$R2/.superpowers/pplan/$E/land.lock/pid"
-out=$(sw land "$E.3" -m "reverse command" 2>&1); rc=$?
-is "land takes over a dead worker's lock" "$rc" 0
+out=$(sw land "$E.3" -m "reverse" 2>&1); rc=$?
+is "a dead worker's lock is taken over (tests then fail as before)" "$rc" 21
+
+echo "== waiting for work"
+(sleep 4; printf '#!/usr/bin/env bash\n. "$(dirname "$0")/../lib/common.sh"\nrev\n' >"$W3/bin/reverse"
+  printf '#!/usr/bin/env bash\n[ "$(printf "ab\\n" | bash bin/reverse)" = "ba" ]\n' >"$W3/tests/test_reverse.sh"
+  commit_in "$W3" "feat: reverse"; sw land "$E.3" -m "reverse command" >/dev/null 2>&1) &
+out=$(sw next "$E" --as w4 2>&1); rc=$?
+is "next without --wait reports nothing ready" "$rc" 10
+out=$(sw next "$E" --as w4 --wait 120 2>&1); rc=$?
+wait
+is "next --wait blocks until a task is ready" "$(printf '%s\n' "$out" | bead_from)" "$E.4"
+W4=$(printf '%s\n' "$out" | wt_from)
 
 echo "== release and resume"
-out=$(sw next "$E" --as w4 2>&1)
-is "task 4 is ready after 1-3" "$(printf '%s\n' "$out" | bead_from)" "$E.4"
-W4=$(printf '%s\n' "$out" | wt_from)
 echo "half done" >"$W4/bin/textkit"
 out=$(sw release "$E.4" -m "out of time" 2>&1); rc=$?
 is "release refuses uncommitted work" "$rc" 2

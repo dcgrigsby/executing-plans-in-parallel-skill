@@ -48,11 +48,14 @@ Controller commands
         Return a claimed bead to the queue (dead or stuck worker).
   finish EPIC
         Verify every task is closed, close the epic, prune worktrees.
+  worker-prompt EPIC NAME one|loop
+        Print the complete, filled-in instructions for one worker.
 
 Worker commands
-  next EPIC [--as NAME]
+  next EPIC [--as NAME] [--wait SECONDS]
         Atomically claim the next ready task and create its worktree.
         Prints the brief. Exit 10: nothing ready yet. Exit 11: all done.
+        --wait blocks up to SECONDS for a task to become ready.
   context EPIC
         Print the shared context (FACT / FAIL / DONE entries).
   note BEAD fact|fail TEXT
@@ -349,34 +352,42 @@ cmd_context() {
 # --- next -------------------------------------------------------------------
 
 cmd_next() {
-  local epic="" actor=""
+  local epic="" actor="" wait_s=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --as) [ $# -ge 2 ] || die "--as needs a name"; actor=$2; shift 2 ;;
+      --wait) [ $# -ge 2 ] || die "--wait needs seconds"; wait_s=$2; shift 2 ;;
       -*) die "next: unknown option $1" ;;
       *) [ -z "$epic" ] || die "next: one epic only"; epic=$1; shift ;;
     esac
   done
-  [ -n "$epic" ] || die "usage: pplan next EPIC [--as NAME]"
+  [ -n "$epic" ] || die "usage: pplan next EPIC [--as NAME] [--wait SECONDS]"
   locate
   local edir
   edir=$(epic_dir "$epic")
   [ -n "$actor" ] || actor="worker-$$-$(date +%s)"
 
-  local bead
-  bead=$(BEADS_ACTOR=$actor bdm ready --parent "$epic" --type task --unassigned \
-    --claim --json 2>/dev/null | json_ids | head -1) || true
+  case "$wait_s" in '' | *[!0-9]*) die "--wait takes whole seconds" ;; esac
 
-  if [ -z "$bead" ]; then
-    local remaining
+  # With --wait, block here until a task is claimable or everything is done,
+  # so a worker never has to improvise its own sleep loop.
+  local bead="" remaining waited=0
+  while :; do
+    bead=$(BEADS_ACTOR=$actor bdm ready --parent "$epic" --type task --unassigned \
+      --claim --json 2>/dev/null | json_ids | head -1) || true
+    [ -z "$bead" ] || break
     remaining=$(count_status "$epic" open,in_progress,blocked,deferred)
     if [ "$remaining" = "0" ]; then
       echo "ALL DONE: every task under $epic is closed."
       exit "$EX_ALL_DONE"
     fi
-    echo "NOTHING READY: $remaining task(s) remain but none is claimable until work in progress lands."
-    exit "$EX_NOTHING_READY"
-  fi
+    if [ "$waited" -ge "$wait_s" ]; then
+      echo "NOTHING READY: $remaining task(s) remain but none is claimable until work in progress lands."
+      exit "$EX_NOTHING_READY"
+    fi
+    sleep 5
+    waited=$((waited + 5))
+  done
 
   local branch wtdir integ
   integ=$(cfg "$edir" branch)
@@ -422,6 +433,33 @@ EOF
     echo "  $(cat "$f") is working on $(basename "$f")"
   done
   [ "$any" -eq 1 ] || echo "  (no other task in progress)"
+}
+
+# --- worker-prompt ----------------------------------------------------------
+
+cmd_worker_prompt() {
+  [ $# -eq 3 ] || die "usage: pplan worker-prompt EPIC NAME one|loop"
+  locate
+  epic_dir "$1" >/dev/null
+  local mode dir script
+  case "$3" in
+    one) mode="ONE TASK" ;;
+    loop) mode="UNTIL DONE" ;;
+    *) die "mode must be 'one' (controller dispatches a worker per task) or 'loop' (worker runs until the plan is done)" ;;
+  esac
+  dir="$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd -P)"
+  script="$dir/scripts/$(basename "$0")"
+  [ -f "$dir/worker-prompt.md" ] || die "worker-prompt.md not found beside scripts/"
+  # Everything after the first '---' line is the prompt proper.
+  awk -v p="$script" -v e="$1" -v n="$2" -v m="$mode" '
+    function sub_all(s, from, to,   i, out) {
+      out = ""
+      while ((i = index(s, from)) > 0) { out = out substr(s, 1, i - 1) to; s = substr(s, i + length(from)) }
+      return out s
+    }
+    body { print sub_all(sub_all(sub_all(sub_all($0, "[PPLAN]", p), "[EPIC]", e), "[NAME]", n), "[MODE]", m); next }
+    /^---[ \t]*$/ { body = 1 }
+  ' "$dir/worker-prompt.md"
 }
 
 # --- note / add -------------------------------------------------------------
@@ -654,6 +692,7 @@ case "$cmd" in
   land) cmd_land "$@" ;;
   release) cmd_release "$@" ;;
   finish) cmd_finish "$@" ;;
+  worker-prompt) cmd_worker_prompt "$@" ;;
   -h | --help | help) usage ;;
   *) usage >&2; die "unknown command: $cmd" ;;
 esac
