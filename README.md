@@ -17,7 +17,7 @@ Coordination needs only `git`, `bd` and bash. There are no hooks, MCP servers or
 ## Install
 
 ```sh
-npx skills add <this repository>
+npx skills add dcgrigsby/executing-plans-in-parallel-skill -g -a claude-code -a gemini-cli -a codex -a zed -a cursor -y
 ```
 
 Requires `bd` 1.3 or later on `PATH`.
@@ -38,3 +38,7 @@ bash tests/run-tests.sh
 ```
 
 See [AGENTS.md](AGENTS.md) for the design decisions and the live-run check.
+
+## License
+
+Apache 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
