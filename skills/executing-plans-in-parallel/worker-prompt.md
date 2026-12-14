@@ -26,6 +26,7 @@ bash [PPLAN] next [EPIC] --as [NAME] --wait 600
 - **Exit 10:** nothing became ready in time. Stop and report `NOTHING READY`.
 - **Exit 11:** the plan is finished. Stop and report `ALL DONE`.
 - **Exit 23:** you cannot write to the repository's git data, so you cannot work here. Nothing is claimed. Stop and report `NOTHING READY`, quoting the error under CONCERNS.
+- **Exit 24:** a tool this work needs (`bd` or `git`) is missing from your environment. Do not install anything. Nothing is claimed. Stop and report `NOTHING READY`, quoting the error under CONCERNS.
 
 Only this command gives you a task. Never start work on a task you did not claim, even if it looks idle.
 

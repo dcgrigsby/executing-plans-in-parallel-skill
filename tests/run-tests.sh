@@ -205,6 +205,16 @@ out=$(cd "$R3" && sw next "$E3" --as unblocked 2>&1); rc=$?
 is "the task is claimable again afterwards" "$rc" 0
 cd "$R2"
 
+echo "== missing bd"
+NOBD="$ROOT/nobd-bin"
+mkdir -p "$NOBD"
+ln -s "$(command -v git)" "$NOBD/git"
+out=$(cd "$R2" && PATH="$NOBD:/usr/bin:/bin" bash "$PPLAN" status "$E" 2>&1); rc=$?
+is "a missing bd exits 24" "$rc" 24
+has "the message names the missing command" "$out" "required command not found: bd"
+has "the message says where to get Beads" "$out" "https://github.com/steveyegge/beads"
+has "the message offers the fallback" "$out" "subagent-driven-development"
+
 echo "== release and resume"
 echo "half done" >"$W4/bin/textkit"
 out=$(sw release "$E.4" -m "out of time" 2>&1); rc=$?

@@ -24,6 +24,7 @@ An agent skill that executes a Superpowers implementation plan with several work
 - **Generated worker prompts pass `-C <repository>` on every command.** Rationale: a worker's shell may start in any directory; a live run on 2026-12-13 had a worker fail with "unknown epic" for exactly that reason.
 - **The repository folder is `executing-plans-in-parallel-skill`; the skill inside is `executing-plans-in-parallel`.** Dan's convention: a repository that holds a skill ends in `-skill`.
 - **A failed worktree creation undoes the claim (`next` exits 23).** Rationale: a Codex worker whose sandbox made `.git` read-only was left holding a task with no claim record, so `release` could not free it.
+- **The skill never installs Beads.** When `bd` (or `git`) is missing, every command exits 24 with a message saying what Beads is, where to get it, and to use `subagent-driven-development` instead; a worker stops and reports. Rationale (Dan, 2026-12-13): installing software unasked is the wrong default. Live-checked with one worker whose environment had no `bd`: it ran one command, installed nothing, and reported the error.
 - **No Gas City runner.** Status: decision (Dan, 2026-12-13). Rationale: the skill already starts workers, hands out tasks and recovers dead ones from the session driving the plan; a city's supervisor would only matter for running a plan with no session open, which is not how Superpowers is used. The beads `pplan` creates are ordinary Beads tasks, so routing them through a city later would not need changes here.
 
 ## Testing a change

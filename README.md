@@ -43,7 +43,7 @@ Tested on macOS only, against one small sample plan.
 
 | Covered | How |
 | --- | --- |
-| Plan parsing, dependency graph, claim races, landing conflicts, failing tests at landing, dead-worker recovery | 82 deterministic script tests (`bash tests/run-tests.sh`) |
+| Plan parsing, dependency graph, claim races, landing conflicts, failing tests at landing, dead-worker recovery, missing Beads | 86 deterministic script tests (`bash tests/run-tests.sh`) |
 | A five-task plan run to completion by Claude workers | Live run |
 | The same plan shared by one Codex worker and one Claude worker | Live run |
 
